@@ -3,8 +3,10 @@
 #include <QPointF>
 #include <QRect>
 #include <QVector>
+#include <condition_variable>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 struct Op {
@@ -27,7 +29,7 @@ struct Region {
 
 class Canvas {
 public:
-	Canvas(obs_source_t *self, bool filter) : self(self), filter(filter) {}
+	Canvas(obs_source_t *self, bool filter);
 	~Canvas();
 
 	obs_source_t *self;
@@ -64,6 +66,8 @@ private:
 	void rebuild();
 	void resetBase();
 	void compose(double now);
+	void touch(); // mark dirty and wake the compose thread
+	void run();   // compose thread: renders frames off the graphics thread
 	int nextStep() const;
 	std::vector<Op> activeTracks() const;
 
@@ -88,11 +92,18 @@ private:
 	std::map<int, Tag> tags;
 	std::vector<Op> pendingTracks;
 	int laserStroke = 0, stepBase = 0, pendingStep = 0;
-	bool dirty = true;
+	bool dirty = true, quit = false;
+	std::condition_variable cv;
+	// Finished frame handed to the graphics thread (guarded by fm, never by m)
+	std::mutex fm;
+	QImage frame;
+	QVector<Region> frameRegions;
+	bool fresh = false, frameTracks = false;
 	gs_texture_t *tex = nullptr;
 	gs_effect_t *fx = nullptr;
 	gs_texrender_t *trackRender = nullptr;
 	gs_stagesurf_t *trackStage = nullptr;
 	bool trackStaged = false;
 	uint64_t trackFrame = 0;
+	std::thread worker; // last: starts after everything else is constructed
 };
