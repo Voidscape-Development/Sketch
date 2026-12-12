@@ -4,9 +4,11 @@
 #include <QLineF>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPolygonF>
 #include <QRadialGradient>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 static double now()
 {
@@ -247,23 +249,37 @@ void Canvas::apply(QImage &dst, const Op &o, QVector<Region> *rg) const
 	default:
 		break;
 	}
-	// Strokes render opaque on a layer first so overlapping segments don't darken
-	QImage layer(dst.size(), QImage::Format_ARGB32_Premultiplied);
+	// Strokes render opaque on a layer first so overlapping segments don't darken; the layer only
+	// covers the stroke (plus room for width, glow and arrow heads), not the whole canvas
+	const float pw = b.tool == Highlighter ? b.size * 2.5f : b.size, pad = qMax(12.f, pw * 4) + pw * 2 + 2;
+	const QRect r = QPolygonF(o.pts).boundingRect().adjusted(-pad, -pad, pad, pad).toAlignedRect() & dst.rect();
+	if (r.isEmpty())
+		return;
+	QImage layer(r.size(), QImage::Format_ARGB32_Premultiplied);
 	layer.fill(Qt::transparent);
 	{
 		QPainter lp(&layer);
 		lp.setRenderHint(QPainter::Antialiasing);
+		lp.translate(-r.topLeft());
 		strokeOp(lp, o);
 	}
 	if (b.tool == Highlighter)
 		p.setOpacity(b.opacity * .45);
 	if (b.tool == Eraser)
 		p.setCompositionMode(QPainter::CompositionMode_DestinationOut);
-	p.drawImage(0, 0, layer);
+	p.drawImage(r.topLeft(), layer);
 }
+
+Canvas::Canvas(obs_source_t *self, bool filter) : self(self), filter(filter), worker(&Canvas::run, this) {}
 
 Canvas::~Canvas()
 {
+	{
+		std::lock_guard l(m);
+		quit = true;
+	}
+	cv.notify_one();
+	worker.join();
 	obs_enter_graphics();
 	gs_texture_destroy(tex);
 	gs_effect_destroy(fx);
@@ -289,16 +305,18 @@ void Canvas::commit(const Op &o, bool keepRedo)
 		apply(base, *it, &baseRegions);
 		ops.erase(it);
 	}
-	dirty = true;
+	touch();
 }
 
 void Canvas::rebuild()
 {
 	img = base.copy();
 	regions = baseRegions;
-	for (auto &o : ops)
-		apply(img, o, &regions);
-	dirty = true;
+	// nothing before the latest clear survives it, so replay from there
+	auto c = std::find_if(ops.rbegin(), ops.rend(), [](const Op &o) { return o.b.tool == Clear; });
+	for (auto it = c == ops.rend() ? ops.begin() : std::prev(c.base()); it != ops.end(); ++it)
+		apply(img, *it, &regions);
+	touch();
 }
 
 void Canvas::down(int id, QPointF p, float pr, const BrushState &b, const QString &text)
@@ -320,7 +338,7 @@ void Canvas::down(int id, QPointF p, float pr, const BrushState &b, const QStrin
 	if (b.tool == Laser)
 		laser.push_back({p, now(), ++laserStroke, b.color});
 	live[id] = o;
-	dirty = true;
+	touch();
 }
 
 void Canvas::move(int id, QPointF p, float pr)
@@ -346,7 +364,7 @@ void Canvas::move(int id, QPointF p, float pr)
 		o.pr.resize(1);
 		o.pr.push_back(pr);
 	}
-	dirty = true;
+	touch();
 }
 
 void Canvas::up(int id)
@@ -357,7 +375,7 @@ void Canvas::up(int id)
 		return;
 	Op o = it->second;
 	live.erase(it);
-	dirty = true;
+	touch();
 	if (o.b.tool == Laser)
 		return;
 	if (o.b.tool == Spotlight || (o.b.fade > 0 && isStroke(o.b.tool))) {
@@ -373,14 +391,14 @@ void Canvas::cancel(int id, bool leave)
 	live.erase(id);
 	if (leave)
 		tags.erase(id);
-	dirty = true;
+	touch();
 }
 
 void Canvas::tag(int id, QPointF p, const QString &name, QColor c)
 {
 	std::lock_guard l(m);
 	tags[id] = {p, name, c, now()};
-	dirty = true;
+	touch();
 }
 
 void Canvas::undo(int id)
@@ -442,9 +460,9 @@ QImage Canvas::exportImage()
 
 void Canvas::resize(int nw, int nh)
 {
-	std::lock_guard l(m);
-	if (nw == w && nh == h)
+	if (nw == w && nh == h) // checked before locking: the filter calls this every frame on the graphics thread
 		return;
+	std::lock_guard l(m);
 	w = nw;
 	h = nh;
 	resetBase();
@@ -571,30 +589,39 @@ void Canvas::compose(double t)
 				     QColor(0x16, 0x18, 0x1d)};
 	if (comp.size() != img.size())
 		comp = QImage(img.size(), QImage::Format_ARGB32_Premultiplied);
-	comp.fill(filter ? QColor(Qt::transparent) : bgs[qBound(0, bg, 3)]);
+	auto overlay = [&](QImage &dst) { // in-progress strokes and tracked shapes
+		for (auto &[id, o] : live)
+			if (o.b.tool != Laser)
+				apply(dst, o, nullptr);
+		for (auto &o : activeTracks())
+			apply(dst, o, nullptr);
+	};
+	if (filter || bg == 0) { // transparent: copy the drawing straight in and draw on top
+		memcpy(comp.bits(), img.constBits(), size_t(img.sizeInBytes()));
+		overlay(comp);
+	} else { // opaque: live strokes (erasers too) must not cut through the background
+		comp.fill(bgs[qBound(0, bg, 3)]);
+		QImage work = img;
+		overlay(work);
+		QPainter bp(&comp);
+		if (bg == 3) {
+			bp.setPen(QColor(0x2a, 0x2c, 0x31));
+			for (int x = 40; x < w; x += 40)
+				bp.drawLine(x, 0, x, h);
+			for (int y = 40; y < h; y += 40)
+				bp.drawLine(0, y, w, y);
+		}
+		bp.drawImage(0, 0, work);
+	}
+	for (auto &o : fading) { // a fading eraser has nothing to erase
+		if (o.b.tool == Eraser)
+			continue;
+		Op e = o;
+		e.b.opacity *= float(qBound(0.0, (o.end - t) / .5, 1.0));
+		apply(comp, e, nullptr);
+	}
 	QPainter p(&comp);
 	p.setRenderHint(QPainter::Antialiasing);
-	if (!filter && bg == 3) {
-		p.setPen(QColor(0x2a, 0x2c, 0x31));
-		for (int x = 40; x < w; x += 40)
-			p.drawLine(x, 0, x, h);
-		for (int y = 40; y < h; y += 40)
-			p.drawLine(0, y, w, y);
-	}
-	QImage work = img;
-	for (auto &[id, o] : live)
-		if (o.b.tool != Laser)
-			apply(work, o, nullptr);
-	for (auto &o : activeTracks())
-		apply(work, o, nullptr);
-	p.drawImage(0, 0, work);
-	for (auto &o : fading) {
-		QImage layer(img.size(), QImage::Format_ARGB32_Premultiplied);
-		layer.fill(Qt::transparent);
-		apply(layer, o, nullptr);
-		p.setOpacity(qBound(0.0, (o.end - t) / .5, 1.0));
-		p.drawImage(0, 0, layer);
-	}
 	for (size_t i = 1; i < laser.size(); i++) {
 		if (laser[i].stroke != laser[i - 1].stroke)
 			continue;
@@ -626,46 +653,82 @@ void Canvas::compose(double t)
 	}
 }
 
+void Canvas::touch()
+{
+	dirty = true;
+	cv.notify_one();
+}
+
+void Canvas::run()
+{
+	std::unique_lock l(m);
+	while (!quit) {
+		const double t = now();
+		const size_t nf = fading.size(), nl = laser.size(), nt = tags.size();
+		std::erase_if(fading, [t](const Op &o) { return o.end <= t; });
+		std::erase_if(laser, [t](const LaserPt &p) { return t - p.t > laserLife; });
+		std::erase_if(tags, [t](const auto &g) { return t - g.second.t > tagLife; });
+		const bool anim = !fading.empty() || !laser.empty() || (!tags.empty() && prefs().tags);
+		const bool changed = std::exchange(dirty, false) || nf != fading.size() || nl != laser.size() ||
+				     nt != tags.size();
+		if (!img.isNull() && (changed || anim)) {
+			compose(t);
+			std::lock_guard f(fm); // hand over the frame; the old one becomes the next compose buffer
+			std::swap(frame, comp);
+			frameRegions = regions;
+			frameTracks = filter && !activeTracks().empty();
+			fresh = true;
+		}
+		// idle until something changes; while animating, wake once per video frame
+		const auto wake = [this] {
+			return quit || dirty;
+		};
+		if (!anim)
+			cv.wait(l, wake);
+		else
+			cv.wait_for(l,
+				    std::chrono::nanoseconds(std::max<uint64_t>(obs_get_frame_interval_ns(), 1000000)),
+				    wake);
+	}
+}
+
+// Graphics thread: never takes m, so drawing, undo and clears can't stall a video frame
 void Canvas::draw()
 {
-	std::lock_guard l(m);
-	if (img.isNull())
-		return;
-	const double t = now();
-	const size_t nf = fading.size(), nl = laser.size(), nt = tags.size();
-	std::erase_if(fading, [t](const Op &o) { return o.end <= t; });
-	std::erase_if(laser, [t](const LaserPt &p) { return t - p.t > laserLife; });
-	std::erase_if(tags, [t](const auto &g) { return t - g.second.t > tagLife; });
-	const bool anim = !fading.empty() || !laser.empty() || (!tags.empty() && prefs().tags);
-	if (dirty || anim || nf != fading.size() || nl != laser.size() || nt != tags.size()) {
-		compose(t);
-		if (tex && (gs_texture_get_width(tex) != uint32_t(w) || gs_texture_get_height(tex) != uint32_t(h))) {
-			gs_texture_destroy(tex);
-			tex = nullptr;
+	{
+		std::lock_guard f(fm);
+		if (fresh) {
+			const uint32_t fw = uint32_t(frame.width()), fh = uint32_t(frame.height());
+			if (tex && (gs_texture_get_width(tex) != fw || gs_texture_get_height(tex) != fh)) {
+				gs_texture_destroy(tex);
+				tex = nullptr;
+			}
+			if (!tex)
+				tex = gs_texture_create(fw, fh, GS_BGRA, 1, nullptr, GS_DYNAMIC);
+			gs_texture_set_image(tex, frame.constBits(), frame.bytesPerLine(), false);
+			fresh = false;
 		}
-		if (!tex)
-			tex = gs_texture_create(w, h, GS_BGRA, 1, nullptr, GS_DYNAMIC);
-		gs_texture_set_image(tex, comp.constBits(), comp.bytesPerLine(), false);
-		dirty = false;
 	}
+	if (!tex)
+		return;
 	gs_effect_t *e = obs_get_base_effect(OBS_EFFECT_DEFAULT);
 	gs_blend_state_push();
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 	gs_effect_set_texture(gs_effect_get_param_by_name(e, "image"), tex);
 	while (gs_effect_loop(e, "Draw"))
-		gs_draw_sprite(tex, 0, w, h);
+		gs_draw_sprite(tex, 0, gs_texture_get_width(tex), gs_texture_get_height(tex));
 	gs_blend_state_pop();
 }
 
 bool Canvas::hasRegions()
 {
-	std::lock_guard l(m);
-	return !regions.isEmpty();
+	std::lock_guard f(fm);
+	return !frameRegions.isEmpty();
 }
 
 void Canvas::drawRegions(gs_texture_t *src)
 {
-	std::lock_guard l(m);
+	std::lock_guard f(fm);
 	if (!fx) {
 		char *f = obs_module_file("regions.effect");
 		fx = gs_effect_create_from_file(f, nullptr);
@@ -674,8 +737,8 @@ void Canvas::drawRegions(gs_texture_t *src)
 	if (!fx)
 		return;
 	vec2 texel;
-	vec2_set(&texel, 1.f / w, 1.f / h);
-	for (auto &r : regions) {
+	vec2_set(&texel, 1.f / gs_texture_get_width(src), 1.f / gs_texture_get_height(src));
+	for (auto &r : frameRegions) {
 		gs_effect_set_texture(gs_effect_get_param_by_name(fx, "image"), src);
 		gs_effect_set_vec2(gs_effect_get_param_by_name(fx, "texel"), &texel);
 		gs_effect_set_float(gs_effect_get_param_by_name(fx, "amount"), qMax(2.f, r.amount));
@@ -689,8 +752,8 @@ void Canvas::drawRegions(gs_texture_t *src)
 
 bool Canvas::hasTracks()
 {
-	std::lock_guard l(m);
-	return filter && !activeTracks().empty();
+	std::lock_guard f(fm);
+	return frameTracks;
 }
 
 // Moves a tracked shape to where its template matches best near the last position (SAD block matching).
@@ -759,12 +822,11 @@ void Canvas::track(gs_texture_t *src)
 				g[size_t(y * tw + x)] = uint8_t((px[0] + px[1] * 2 + px[2]) / 4);
 			}
 		gs_stagesurface_unmap(trackStage);
-		if (same) {
-			std::lock_guard l(m);
+		// skip this frame's step rather than wait for the compose thread or an undo
+		if (std::unique_lock l(m, std::try_to_lock); same && l)
 			for (Op &o : ops)
 				if (o.b.tool == Track && follow(o, g, tw, th, double(tw) / w))
-					dirty = true;
-		}
+					touch();
 	}
 	if (!trackRender)
 		trackRender = gs_texrender_create(GS_BGRA, GS_ZS_NONE);
